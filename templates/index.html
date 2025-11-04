@@ -1,0 +1,311 @@
+cat > templates/index.html << 'HTML'
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>🎧 VoiceMeet Pro</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <meta name="color-scheme" content="dark light" />
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen flex items-center justify-center p-4">
+  <div class="w-full max-w-md bg-gray-900/70 backdrop-blur rounded-2xl shadow-xl p-5 space-y-4 border border-white/5">
+    <div class="text-center space-y-1">
+      <h1 class="text-2xl font-extrabold tracking-tight text-blue-400">🎧 VoiceMeet Pro</h1>
+      <p class="text-sm text-gray-400">مكالمات صوتية فورية + تسجيل المكالمة</p>
+    </div>
+
+    <div class="space-y-2">
+      <label class="text-sm text-gray-300">اسم الغرفة</label>
+      <input id="roomInput" type="text" placeholder="مثال: vm2025"
+        class="w-full rounded-xl bg-gray-800/80 border border-white/10 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+      <div class="grid grid-cols-2 gap-2">
+        <button id="joinBtn"  class="bg-blue-600 hover:bg-blue-700 rounded-xl py-2 font-medium">دخول</button>
+        <button id="leaveBtn" class="bg-rose-600 hover:bg-rose-700 rounded-xl py-2 font-medium">خروج</button>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-3 gap-2">
+      <button id="callBtn"    class="bg-emerald-600 hover:bg-emerald-700 rounded-xl py-2 font-medium">🎤 بدء مكالمة</button>
+      <button id="muteBtn"    class="bg-yellow-600 hover:bg-yellow-700 rounded-xl py-2 font-medium">🔇 كتم</button>
+      <button id="hangBtn"    class="bg-red-600 hover:bg-red-700 rounded-xl py-2 font-medium">🛑 إنهاء</button>
+    </div>
+
+    <div class="grid grid-cols-2 gap-2">
+      <button id="recStartBtn" class="bg-indigo-600 hover:bg-indigo-700 rounded-xl py-2 font-medium disabled:opacity-40" disabled>🎙️ بدء التسجيل</button>
+      <button id="recStopBtn"  class="bg-indigo-800 hover:bg-indigo-900 rounded-xl py-2 font-medium disabled:opacity-40" disabled>⏹️ إيقاف وحفظ</button>
+    </div>
+
+    <div class="space-y-2">
+      <label class="text-sm text-gray-300">الحالة</label>
+      <div id="status" class="rounded-xl bg-black/30 border border-white/10 p-3 text-sm">غير متصل</div>
+    </div>
+
+    <div class="space-y-2">
+      <label class="text-sm text-gray-300">الرسائل (اختياري)</label>
+      <div id="messages" class="h-40 overflow-y-auto bg-black/30 rounded-xl border border-white/10 p-3 text-sm space-y-1"></div>
+      <div class="flex gap-2">
+        <input id="msgInput" type="text" placeholder="اكتب رسالة..."
+          class="flex-1 rounded-xl bg-gray-800/80 border border-white/10 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-green-500" />
+        <button id="sendBtn" class="bg-green-600 hover:bg-green-700 rounded-xl px-4 py-2 font-medium">إرسال</button>
+      </div>
+    </div>
+
+    <!-- الصوت المستلم -->
+    <audio id="remoteAudio" autoplay playsinline class="hidden"></audio>
+  </div>
+
+<script>
+/* ========== المتغيرات العامة ========== */
+const socket = io();
+let roomId = null;
+
+let pc = null;
+let localStream = null;
+let remoteStream = null;
+
+let isMuted = false;
+let callActive = false;
+
+let rec = null;            // MediaRecorder
+let recChunks = [];
+let mixedStream = null;    // يجمع صوت المرسل والمستقبل
+
+/* ========== عناصر الواجهة ========== */
+const roomInput   = document.getElementById('roomInput');
+const statusBox   = document.getElementById('status');
+const msgInput    = document.getElementById('msgInput');
+const messages    = document.getElementById('messages');
+const remoteAudio = document.getElementById('remoteAudio');
+
+const joinBtn     = document.getElementById('joinBtn');
+const leaveBtn    = document.getElementById('leaveBtn');
+const callBtn     = document.getElementById('callBtn');
+const hangBtn     = document.getElementById('hangBtn');
+const muteBtn     = document.getElementById('muteBtn');
+
+const recStartBtn = document.getElementById('recStartBtn');
+const recStopBtn  = document.getElementById('recStopBtn');
+const sendBtn     = document.getElementById('sendBtn');
+
+/* ========== أدوات مساعدة ========== */
+function setStatus(txt) { statusBox.textContent = txt; }
+function addMsg(t, kind='chat') {
+  const div = document.createElement('div');
+  div.className = kind === 'system' ? 'text-yellow-400' : 'text-gray-100';
+  div.textContent = t;
+  messages.appendChild(div);
+  messages.scrollTop = messages.scrollHeight;
+}
+
+/* ========== Socket.IO أحداث عامة ========== */
+socket.on('system', d => addMsg(d.text, 'system'));
+socket.on('chat',   d => addMsg('💬 ' + d.text));
+socket.on('signal', onSignal); // استلام إشارات WebRTC من الطرف الآخر
+
+/* ========== الانضمام/الخروج ========== */
+joinBtn.onclick = () => {
+  const r = roomInput.value.trim();
+  if(!r) return alert('اكتب اسم الغرفة أولًا');
+  roomId = r;
+  socket.emit('join', { room: roomId });
+  setStatus('✅ دخلت الغرفة ' + roomId);
+};
+
+leaveBtn.onclick = () => {
+  if(!roomId) return;
+  socket.emit('leave', { room: roomId });
+  setStatus('🚪 غادرت الغرفة ' + roomId);
+  roomId = null;
+};
+
+/* ========== رسائل نصية اختيارية ========== */
+sendBtn.onclick = () => {
+  const t = msgInput.value.trim();
+  if(!t || !roomId) return;
+  socket.emit('message', { room: roomId, text: t });
+  msgInput.value = '';
+};
+
+/* ========== إعداد WebRTC ========== */
+function createPeer() {
+  pc = new RTCPeerConnection({
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+  });
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate && roomId) {
+      socket.emit('signal', { room: roomId, type: 'candidate', candidate: e.candidate });
+    }
+  };
+
+  pc.ontrack = (e) => {
+    if (!remoteStream) remoteStream = new MediaStream();
+    remoteStream = e.streams[0];
+    remoteAudio.srcObject = remoteStream;
+    remoteAudio.classList.remove('hidden');
+    setStatus('🔊 صوت الطرف الآخر جاهز');
+
+    // جهّز التسجيل عند توفر المسارين
+    maybeEnableRecording();
+  };
+}
+
+async function ensureLocalMic() {
+  if (localStream) return localStream;
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    setStatus('🎤 الميكروفون جاهز');
+  } catch (err) {
+    alert('رفض إذن الميكروفون: ' + err.message);
+    throw err;
+  }
+  return localStream;
+}
+
+function addLocalTracks() {
+  if (!pc || !localStream) return;
+  localStream.getAudioTracks().forEach(t => pc.addTrack(t, localStream));
+}
+
+/* ========== بدء المكالمة ========== */
+callBtn.onclick = async () => {
+  try {
+    if (!roomId) return alert('ادخل غرفة أولًا');
+    await ensureLocalMic();
+
+    if (!pc) createPeer();
+    addLocalTracks();
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    socket.emit('signal', { room: roomId, type: 'offer', sdp: offer });
+    callActive = true;
+    setStatus('📡 إرسال عرض الاتصال…');
+  } catch (e) {
+    console.error(e);
+    setStatus('❌ فشل بدء المكالمة: ' + e.message);
+  }
+};
+
+/* ========== استقبال إشارات الطرف الآخر ========== */
+async function onSignal(msg) {
+  try {
+    if (!pc) createPeer();
+
+    if (msg.type === 'offer') {
+      await ensureLocalMic();
+      addLocalTracks();
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit('signal', { room: roomId, type: 'answer', sdp: answer });
+      callActive = true;
+      setStatus('🔁 أرسلنا الرد…');
+    } else if (msg.type === 'answer') {
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+      setStatus('✅ الاتصال تم بنجاح');
+    } else if (msg.type === 'candidate' && msg.candidate) {
+      await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+    }
+  } catch (e) {
+    console.error(e);
+    setStatus('❌ خطأ في الإشارات: ' + e.message);
+  }
+}
+
+/* ========== كتم/تشغيل المايك ========== */
+muteBtn.onclick = () => {
+  if (!localStream) return;
+  const track = localStream.getAudioTracks()[0];
+  if (!track) return;
+  isMuted = !isMuted;
+  track.enabled = !isMuted;
+  muteBtn.textContent = isMuted ? '🔈 إلغاء الكتم' : '🔇 كتم';
+  setStatus(isMuted ? '🔕 تم كتم المايك' : '🔔 المايك يعمل');
+};
+
+/* ========== إنهاء المكالمة ========== */
+hangBtn.onclick = () => endCall('🛑 تم إنهاء المكالمة');
+
+function endCall(msg='') {
+  if (pc) { pc.getSenders().forEach(s => { try { s.track && s.track.stop(); } catch(_){} }); pc.close(); pc = null; }
+  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+  remoteAudio.srcObject = null; remoteStream = null;
+  callActive = false;
+  // إيقاف التسجيل لو شغال
+  if (rec && rec.state !== 'inactive') try { rec.stop(); } catch(_){}
+  rec = null; recChunks = []; mixedStream = null;
+  recStartBtn.disabled = true;
+  recStopBtn.disabled  = true;
+  if (msg) setStatus(msg);
+}
+
+/* ========== التسجيل (الطرفين) ========== */
+function maybeEnableRecording() {
+  // نفعّل زر التسجيل لما يكون عندنا مسار محلي ومسار بعيد
+  const haveLocal = !!(localStream && localStream.getAudioTracks()[0]);
+  const haveRemote = !!(remoteStream && remoteStream.getAudioTracks()[0]);
+  if (haveLocal && haveRemote) {
+    recStartBtn.disabled = false;
+  }
+}
+
+recStartBtn.onclick = () => {
+  if (rec && rec.state === 'recording') return;
+
+  // نجهز Stream مدمج فيه المسارين
+  mixedStream = new MediaStream();
+  const lt = localStream.getAudioTracks()[0];
+  const rt = remoteStream.getAudioTracks()[0];
+  if (lt) mixedStream.addTrack(lt);
+  if (rt) mixedStream.addTrack(rt);
+
+  try {
+    rec = new MediaRecorder(mixedStream, { mimeType: 'audio/webm' });
+  } catch (e) {
+    // fallback بدون تحديد mimeType
+    rec = new MediaRecorder(mixedStream);
+  }
+
+  recChunks = [];
+  rec.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+  rec.onstop = () => {
+    const blob = new Blob(recChunks, { type: 'audio/webm' });
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    const ts   = new Date().toISOString().replace(/[:.]/g, '-');
+    a.href = url;
+    a.download = `voicemeet-recording-${ts}.webm`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  rec.start(1000); // تجمع كل ثانية
+  recStartBtn.disabled = true;
+  recStopBtn.disabled  = false;
+  setStatus('⏺️ بدأ تسجيل المكالمة…');
+};
+
+recStopBtn.onclick = () => {
+  if (rec && rec.state === 'recording') {
+    rec.stop();
+    recStartBtn.disabled = false;
+    recStopBtn.disabled  = true;
+    setStatus('💾 تم حفظ التسجيل (سيتم التحميل الآن)');
+  }
+};
+
+/* طلب إذن المايك مبكّرًا لتحسين التجربة على الموبايل/الويب */
+(async () => {
+  try { await navigator.mediaDevices.getUserMedia({ audio: true }).then(s => { s.getTracks().forEach(t => t.stop()); }); } catch(_) {}
+})();
+</script>
+</body>
+</html>
+HTML
+
